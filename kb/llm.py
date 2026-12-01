@@ -117,7 +117,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -129,7 +129,6 @@ def _load_cache() -> dict[str, dict]:
 def _cache_key(model: str, system: str, prompt: str, max_tokens: int) -> str:
     raw = json.dumps([model, system, prompt, max_tokens], ensure_ascii=False)
     return hashlib.md5(raw.encode()).hexdigest()
-
 
 # ------------------------------------------------------------------------ providers
 THINKING_FLOOR = int(os.getenv("LLM_MIN_MAX_TOKENS", "2048"))
@@ -197,6 +196,7 @@ def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[
     return text, approx_tokens(system + prompt), approx_tokens(text)
 
 
+
 def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     import tempfile
 
@@ -208,7 +208,8 @@ def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
             input=full, capture_output=True, text=True, timeout=600, cwd=tempfile.gettempdir())
         if out.returncode != 0:
             raise RuntimeError(f"codex exec failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()[-400:]}")
-        text = open(last.name).read().strip()
+        with open(last.name, encoding="utf-8") as fh:
+            text = fh.read().strip()
     return text, approx_tokens(full), approx_tokens(text)
 
 
@@ -269,7 +270,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 

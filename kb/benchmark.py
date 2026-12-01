@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from collections import defaultdict
 
@@ -36,15 +37,16 @@ def _systems() -> dict:
 
 
 def load_questions() -> list[dict]:
-    return json.loads((config.DATA / "questions.json").read_text())
+    return json.loads((config.DATA / "questions.json").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------- metrics
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    if not gold:
+        return None
+    return len(set(pages) & set(gold)) / len(set(gold))
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,9 +66,25 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
-
+    answer = "" if answer is None else str(answer)
+    if q.get("type") == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "Correctly declined an unsupported question."}
+    prompt = (f"Question: {q['question']}\n\nReference answer: {q['expected']}\n\n"
+              f"Candidate answer: {answer}\n\nGrade:")
+    data = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=250), default={})
+    if not isinstance(data, dict):
+        data = {}
+    try:
+        score = float(data.get("score", 0))
+    except (TypeError, ValueError):
+        score = 0.0
+    if not math.isfinite(score):
+        score = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda value: abs(value - score))
+    reason_raw = data.get("reason")
+    reason = reason_raw.strip() if isinstance(reason_raw, str) and reason_raw.strip() \
+        else "Invalid or missing judge response."
+    return {"score": score, "reason": reason}
 
 # --------------------------------------------------------------------------- run
 def run_one(system: str, fn, q: dict) -> dict:
@@ -75,15 +93,21 @@ def run_one(system: str, fn, q: dict) -> dict:
     t0 = time.perf_counter()
     try:
         out = fn(q["question"])
+        if not isinstance(out, dict):
+            raise TypeError("system output must be a dict")
+        answer = "" if out.get("answer") is None else str(out.get("answer"))
+        pages = out.get("pages", [])
+        if not isinstance(pages, list):
+            pages = []
         error = None
     except Exception as e:                                   # a broken system must not kill the run
-        out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"
+        out, answer, pages, error = {}, "", [], f"{type(e).__name__}: {e}"
     latency = time.perf_counter() - t0
     u = llm.reset_usage()
-    verdict = judge(q, out["answer"]) if not error else {"score": 0.0, "reason": error}
+    verdict = judge(q, answer) if not error else {"score": 0.0, "reason": error}
     llm.reset_usage()
-    return {"id": q["id"], "type": q["type"], "system": system, "answer": out["answer"],
-            "pages": out.get("pages", []), "recall": page_recall(out.get("pages", []), q["gold_pages"]),
+    return {"id": q["id"], "type": q["type"], "system": system, "answer": answer,
+            "pages": pages, "recall": page_recall(pages, q["gold_pages"]),
             "score": verdict["score"], "reason": verdict["reason"], "error": error,
             "latency_s": round(latency, 2), "llm_seconds": round(u.seconds, 2), "calls": u.calls,
             "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
@@ -94,6 +118,22 @@ def run_one(system: str, fn, q: dict) -> dict:
             "steps": out.get("steps"),
             "context_tokens": out.get("context_tokens")}
 
+def _read_results() -> list[dict]:
+    """Read bench_results.jsonl, skipping blank or truncated lines."""
+    if not RESULTS.exists():
+        return []
+    rows = []
+    for line in RESULTS.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and "system" in row and "id" in row:
+            rows.append(row)
+    return rows
 
 def run(systems: list[str], ids: list[str] | None = None) -> None:
     table = _systems()
@@ -103,17 +143,20 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
+        # Failed rows are retried on the next invocation; successful rows remain resumable.
+        latest = {(r["system"], r["id"]): r for r in _read_results()}
+        done = {key for key, row in latest.items() if not row.get("error")}
     jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
-    with RESULTS.open("a") as f:
+    needs_separator = RESULTS.exists() and RESULTS.stat().st_size > 0 and not RESULTS.read_bytes().endswith(b"\n")
+    with RESULTS.open("a", encoding="utf-8") as f:
+        if needs_separator:
+            f.write("\n")
         for i, row in enumerate(llm.imap(lambda job: run_one(job[0], table[job[0]], job[1]), jobs), 1):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
             print(f"  [{i}/{len(jobs)}] {row['system']:11s} {row['id']} score={row['score']} "
                   f"recall={row['recall']} {row['latency_s']}s" + (f"  ERROR {row['error']}" if row["error"] else ""))
-
-
 # --------------------------------------------------------------------------- report
 def _mean(xs):
     xs = [x for x in xs if x is not None]
@@ -148,7 +191,9 @@ def _price_line(rows) -> str:
 def report() -> str:
     if not RESULTS.exists():
         raise SystemExit("no results yet: run `python -m kb.benchmark` first")
-    rows = [json.loads(line) for line in RESULTS.read_text().splitlines()]
+    rows = _read_results()
+    if not rows:
+        raise SystemExit("no valid result rows: rerun `python -m kb.benchmark`")
     latest = {(r["system"], r["id"]): r for r in rows}          # last run wins
     by_sys = defaultdict(list)
     for r in latest.values():
@@ -175,7 +220,7 @@ def report() -> str:
         lines.append(f"| {t} (n={n}) | " + " | ".join(cells) + " |")
     costs_path = config.OUT / "index_costs.json"
     if costs_path.exists():
-        costs = json.loads(costs_path.read_text())
+        costs = json.loads(costs_path.read_text(encoding="utf-8"))
         lines += ["", "## One-off indexing cost", "", "| index | LLM calls | tokens in / out | LLM time (s) | cost (USD) |",
                   "|---|---|---|---|---|"]
         for name, c in costs.items():
@@ -189,8 +234,9 @@ def report() -> str:
               "indexing cost is priced when the index is built. "
               "Latency = max(wall time, recorded LLM time): cache hits replay the original call latency."]
     text = "\n".join(lines) + "\n"
-    REPORT.write_text(text)
+    REPORT.write_text(text, encoding="utf-8")
     return text
+
 
 
 if __name__ == "__main__":

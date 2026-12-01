@@ -21,7 +21,7 @@ def _load_dotenv() -> None:
     env = ROOT / ".env"
     if not env.exists():
         return
-    for line in env.read_text().splitlines():
+    for line in env.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -34,7 +34,6 @@ def _load_dotenv() -> None:
         else:
             value = re.split(r"\s#", value, maxsplit=1)[0].strip()   # unquoted: drop " # comment", keep x#y
         os.environ.setdefault(key.strip(), value)
-
 
 _load_dotenv()
 

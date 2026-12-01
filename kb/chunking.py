@@ -32,21 +32,122 @@ def fixed_chunks(page: dict, size: int = 1200, overlap: int = 200) -> list[dict]
     return out
 
 
-def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
-    """One chunk per section, text prefixed with its breadcrumb.
+def _blocks(body: str) -> list[str]:
+    """Tách thân thành các khối theo dòng trống, nhưng KHÔNG tách bên trong code fence."""
+    blocks: list[str] = []
+    cur: list[str] = []
+    in_code = False
+    for line in body.splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+        if not in_code and not line.strip():     # dòng trống ngoài code -> hết khối
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+            continue
+        cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    return blocks
 
-    Rules:
-      * A heading line (`## Foo`) starts a new section. Lines inside ``` code fences are
-        never headings (code comments often start with '#').
-      * The breadcrumb is the page title followed by the *current* H2/H3/... path, e.g.
-        "Combos > Arrangements > Lens". The H1 is the page title, do not repeat it.
-      * Skip sections whose body (without the breadcrumb) is empty.
-      * If a section is longer than `max_chars`, split it on blank lines into pieces of at
-        most ~max_chars, each piece keeping the same breadcrumb.
-      * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
-    """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+
+def _split_long_block(block: str, max_chars: int) -> list[str]:
+    """Chia một block > max_chars theo dòng; dòng quá dài thì cắt theo ký tự."""
+    lines = block.splitlines()
+    fence_open = lines[0] if lines and _FENCE.match(lines[0]) else None
+    if fence_open:                                   # bỏ fence mở/đóng, bọc lại từng mảnh sau
+        inner = lines[1:]
+        if inner and _FENCE.match(inner[-1]):
+            inner = inner[:-1]
+        lines = inner
+        budget = max_chars - len(fence_open) - 5     # chừa chỗ cho "\n" + "\n```"
+    else:
+        budget = max_chars
+
+    pieces: list[str] = []
+    cur = ""
+    for line in lines:
+        while len(line) > budget:                    # dòng đơn lẻ quá dài: cắt theo ký tự
+            if cur:
+                pieces.append(cur)
+                cur = ""
+            pieces.append(line[:budget])
+            line = line[budget:]
+        if cur and len(cur) + 1 + len(line) > budget:
+            pieces.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        pieces.append(cur)
+
+    if fence_open:
+        pieces = [f"{fence_open}\n{p}\n```" for p in pieces]
+    return pieces
+
+
+def _split_body(body: str, max_chars: int) -> list[str]:
+    """Gom block thành mảnh <= max_chars; block đơn lẻ quá dài được chia tiếp."""
+    if len(body) <= max_chars:
+        return [body]
+    pieces: list[str] = []
+    cur = ""
+    for block in _blocks(body):
+        if len(block) > max_chars:                   # block quá dài: flush rồi chia riêng
+            if cur:
+                pieces.append(cur)
+                cur = ""
+            pieces.extend(_split_long_block(block, max_chars))
+        elif cur and len(cur) + 2 + len(block) > max_chars:
+            pieces.append(cur)
+            cur = block
+        else:
+            cur = f"{cur}\n\n{block}" if cur else block
+    if cur:
+        pieces.append(cur)
+    return pieces
+
+
+def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
+    """One chunk per section, text prefixed with its breadcrumb. (docstring giữ như file gốc)"""
+    chunks: list[dict] = []
+    path: list[tuple[int, str]] = []      # stack (level, text); H1 không được push
+    buf: list[str] = []
+    in_code = False
+    counter = 0
+
+    def breadcrumb() -> str:
+        return " > ".join([page["title"]] + [t for _, t in path])
+
+    def flush() -> None:
+        nonlocal counter
+        body = "\n".join(buf).strip()
+        buf.clear()
+        if not body:                      # section rỗng thì bỏ qua
+            return
+        bc = breadcrumb()
+        for piece in _split_body(body, max_chars):
+            chunks.append(_chunk(page, counter, bc, f"{bc}\n\n{piece.strip()}"))
+            counter += 1
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+            buf.append(line)              # dòng fence thuộc thân section
+            continue
+        m = None if in_code else _HEADING.match(line)
+        if m:
+            level, text = len(m.group(1)), m.group(2).strip()
+            flush()                                      # 1. flush bằng path cũ
+            while path and path[-1][0] >= level:         # 2. bỏ mục level >= n
+                path.pop()
+            if level >= 2:                               # 3. H1 là tiêu đề trang
+                path.append((level, text))
+            continue                                     # heading không vào thân
+        buf.append(line)
+
+    flush()                                              # flush section cuối trang
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
